@@ -1,0 +1,568 @@
+diff --git a/1.21.11/src/main/java/dev/argus/client/modules/PlacementModule.java b/1.21.11/src/main/java/dev/argus/client/modules/PlacementModule.java
+index 463a597..1a58702 100644
+--- a/1.21.11/src/main/java/dev/argus/client/modules/PlacementModule.java
++++ b/1.21.11/src/main/java/dev/argus/client/modules/PlacementModule.java
+@@ -162,6 +162,10 @@ public abstract class PlacementModule extends Module {
+       return false;
+    }
+ 
++   protected boolean bypassPlacementDelay() {
++      return false;
++   }
++
+    protected boolean usesBatchRotations() {
+       Setting<Boolean> movementSyncSettingRef = antiCheatModule.movementSyncSetting;
+       if (movementSyncSettingRef.getValue()) {
+@@ -309,7 +313,7 @@ public abstract class PlacementModule extends Module {
+                      if (!multiTaskModule.shouldPauseModule(this)) {
+                         ElapsedTimer placementTimerSnapshot = this.placementTimer;
+                         long delayMillis = this.placementDelaySetting.getValue().intValue();
+-                        if (placementTimerSnapshot.hasElapsed(delayMillis)) {
++                        if (this.bypassPlacementDelay() || placementTimerSnapshot.hasElapsed(delayMillis)) {
+                            List<BlockPos> candidates = this.getPlacementPositions();
+                            InventoryUtils.SwapSlot blockSlot = this.findPlacementSwapSlot();
+                            this.filterPlacementPositions(blockSlot, candidates);
+diff --git a/1.21.11/src/main/java/dev/argus/client/modules/combat/AnchorAuraModule.java b/1.21.11/src/main/java/dev/argus/client/modules/combat/AnchorAuraModule.java
+index 2d1b031..c5a985b 100644
+--- a/1.21.11/src/main/java/dev/argus/client/modules/combat/AnchorAuraModule.java
++++ b/1.21.11/src/main/java/dev/argus/client/modules/combat/AnchorAuraModule.java
+@@ -133,6 +133,7 @@ public class AnchorAuraModule extends Module {
+    @Override
+    public void onEnable() {
+       this.targetDamage = null;
++      this.placementData.set(null);
+       if (this.calculationFuture != null) {
+          try {
+             this.calculationFuture.complete(null);
+@@ -225,8 +226,7 @@ public class AnchorAuraModule extends Module {
+       }
+ 
+       if (glowstoneHand != null) {
+-         InteractionHand interactionHand = InteractionHand.MAIN_HAND;
+-         this.interactWithAnchor(position, direction, hitPoint, interactionHand);
++         this.interactWithAnchor(position, direction, hitPoint, glowstoneHand);
+       } else {
+          Item slotItemSnapshot = Items.GLOWSTONE;
+          int glowstoneSlot = InventoryUtils.findHotbarSlot(slotItemSnapshot);
+@@ -241,6 +241,29 @@ public class AnchorAuraModule extends Module {
+       this.actionTimer.reset();
+    }
+ 
++   // Offhand glowstone makes a main hand click charge the anchor, so move it to the main hand's slot
++   // and click from another slot, which leaves the old held item in the offhand.
++   private boolean detonateAnchor(BlockPos position, Direction direction, Vec3 hitPoint, int originalSlot) {
++      if (!ClientAccess.argusclientMinecraft.player.getOffhandItem().is(Items.GLOWSTONE)) {
++         this.interactWithAnchor(position, direction, hitPoint, InteractionHand.MAIN_HAND);
++         return true;
++      }
++
++      int selectedSlot = ClientAccess.argusclientMinecraft.player.getInventory().getSelectedSlot();
++      for (int slot = 0; slot < 9; slot++) {
++         if (slot != selectedSlot && !ClientAccess.argusclientMinecraft.player.getInventory().getItem(slot).is(Items.GLOWSTONE)) {
++            PacketSender.sendSwapOffhand();
++            InventoryUtils.selectHotbarSlotForPlacement(slot);
++            this.interactWithAnchor(position, direction, hitPoint, InteractionHand.MAIN_HAND);
++            InventoryUtils.selectHotbarSlotForPlacement(selectedSlot);
++            PacketSender.sendSwapOffhand();
++            return true;
++         }
++      }
++
++      return false;
++   }
++
+    private boolean shouldRejectDamage(BlockPos position, AnchorTargetDamage targetDamage) {
+       if (targetDamage == null) {
+          return true;
+@@ -512,6 +535,21 @@ public class AnchorAuraModule extends Module {
+       return bestPlacement;
+    }
+ 
++   private boolean shouldReplacePlacement(AnchorPlacementResult candidate) {
++      AnchorPlacementResult current = (AnchorPlacementResult)this.placementData.get();
++      if (current == null) {
++         return true;
++      }
++
++      // Finish an anchor that is already down; otherwise require a real gain to avoid flicker.
++      if (this.isAnchorBlock(current.base())) {
++         return false;
++      }
++
++      AnchorTargetDamage currentDamage = AnchorTargetDamage.calculateForBase(this, current.base());
++      return currentDamage == null || candidate.targetDamage().damage() > currentDamage.damage() + 1.0;
++   }
++
+    private void updateCalculation() {
+       if (this.placementData.get() != null) {
+          BlockPos positionSnapshot = ((AnchorPlacementResult)this.placementData.get()).base();
+@@ -520,12 +558,10 @@ public class AnchorAuraModule extends Module {
+          }
+       }
+ 
+-      if (this.calculationFuture != null && this.calculationFuture.isDone() && this.placementData.get() == null) {
++      if (this.calculationFuture != null && this.calculationFuture.isDone()) {
+          try {
+             AnchorPlacementResult completedPlacement = this.calculationFuture.get();
+-            if (completedPlacement == null) {
+-               this.placementData.set(null);
+-            } else {
++            if (completedPlacement != null && this.shouldReplacePlacement(completedPlacement)) {
+                this.placementData.set(completedPlacement);
+                this.targetDamage = completedPlacement.targetDamage();
+             }
+@@ -606,6 +642,11 @@ public class AnchorAuraModule extends Module {
+                   IntegerProperty chargeProperty = RespawnAnchorBlock.CHARGE;
+                   Integer charges = state.getValue(chargeProperty);
+                   if (charges == 0) {
++                     // Without glowstone there is nothing to detonate yet.
++                     if (InventoryUtils.getHandForItem(Items.GLOWSTONE) == null && InventoryUtils.findHotbarSlot(Items.GLOWSTONE) == -1) {
++                        return;
++                     }
++
+                      this.chargeAnchor(position, direction, originalSlot);
+                   }
+ 
+@@ -617,7 +658,26 @@ public class AnchorAuraModule extends Module {
+ 
+                   Vec3 detonationCenter = Vec3.atCenterOf(position);
+                   InteractionHand detonationHand = InteractionHand.MAIN_HAND;
+-                  this.interactWithAnchor(position, direction, detonationCenter, detonationHand);
++                  // Using glowstone on a charged anchor adds a charge instead of exploding it.
++                  boolean holdingGlowstone = ClientAccess.argusclientMinecraft.player.getMainHandItem().is(Items.GLOWSTONE);
++                  if (holdingGlowstone) {
++                     int detonationSlot = InventoryUtils.findHotbarSlot(stack -> !stack.is(Items.GLOWSTONE));
++                     if (detonationSlot == -1) {
++                        return;
++                     }
++
++                     InventoryUtils.selectHotbarSlotForPlacement(detonationSlot);
++                  }
++
++                  boolean detonated = this.detonateAnchor(position, direction, detonationCenter, originalSlot);
++                  if (holdingGlowstone) {
++                     InventoryUtils.selectHotbarSlotForPlacement(originalSlot);
++                  }
++
++                  if (!detonated) {
++                     return;
++                  }
++
+                   if (this.inhibitSetting.getValue()) {
+                      ClientLevel levelSnapshot = ClientAccess.argusclientMinecraft.level;
+                      Block airBlock = Blocks.AIR;
+diff --git a/1.21.11/src/main/java/dev/argus/client/modules/combat/AuraAttackCooldown.java b/1.21.11/src/main/java/dev/argus/client/modules/combat/AuraAttackCooldown.java
+index 48567a6..4788cf1 100644
+--- a/1.21.11/src/main/java/dev/argus/client/modules/combat/AuraAttackCooldown.java
++++ b/1.21.11/src/main/java/dev/argus/client/modules/combat/AuraAttackCooldown.java
+@@ -26,12 +26,6 @@ public final class AuraAttackCooldown implements ClientAccess {
+    }
+ 
+    public float getAttackStrength(ItemStack stack) {
+-      float partialTick = 0.5F;
+-      if (this.aura.tPSSyncSetting.getValue()) {
+-         ServerStateManager tickManager = ClientContext.serverStateManager;
+-         partialTick -= 20.0F - tickManager.getTickRate();
+-      }
+-
+       int ticksSinceAttack = ((PlayerState)ClientAccess.argusclientMinecraft.player).argusclient$getLastAttackedTicksServer();
+       LocalPlayer attackSpeedPlayer = ClientAccess.argusclientMinecraft.player;
+       Holder attackSpeedAttribute = Attributes.ATTACK_SPEED;
+@@ -50,7 +44,14 @@ public final class AuraAttackCooldown implements ClientAccess {
+ 
+       double attackPeriod = 1.0 / effectiveSpeed;
+       float attackTicks = (float)(attackPeriod * 20.0);
+-      float strength = (ticksSinceAttack + partialTick) / attackTicks;
++      float elapsedTicks = ticksSinceAttack + 0.5F;
++      if (this.aura.tPSSyncSetting.getValue()) {
++         // Scale by tick rate: a lagging server recharges proportionally slower for every weapon.
++         ServerStateManager tickManager = ClientContext.serverStateManager;
++         elapsedTicks *= Mth.clamp(tickManager.getTickRate(), 1.0F, 20.0F) / 20.0F;
++      }
++
++      float strength = elapsedTicks / attackTicks;
+       return Mth.clamp(strength, 0.0F, 1.0F);
+    }
+ 
+diff --git a/1.21.11/src/main/java/dev/argus/client/modules/combat/AutoCrystalModule.java b/1.21.11/src/main/java/dev/argus/client/modules/combat/AutoCrystalModule.java
+index 1d91070..67a149f 100644
+--- a/1.21.11/src/main/java/dev/argus/client/modules/combat/AutoCrystalModule.java
++++ b/1.21.11/src/main/java/dev/argus/client/modules/combat/AutoCrystalModule.java
+@@ -373,6 +373,14 @@ public class AutoCrystalModule extends Module {
+          }
+       }
+ 
++      // A held spot that is now out of range or unsafe must not block weaker, usable ones.
++      if (currentTargetDamage != null
++         && eyePosition != null
++         && (eyePosition.distanceTo(currentPlacement.base().getCenter()) > this.placeRangeSetting.getValue()
++            || this.isUnsafeToPlace(currentPlacement.base(), currentTargetDamage.target(), currentTargetDamage.damage()))) {
++         currentTargetDamage = null;
++      }
++
+       for (double offsetX = -Math.floor(this.placeRangeSetting.getValue().floatValue());
+          offsetX < Math.ceil(this.placeRangeSetting.getValue().floatValue());
+          offsetX++
+@@ -506,6 +514,27 @@ public class AutoCrystalModule extends Module {
+       return bestPlacement;
+    }
+ 
++   // Placement results are computed ahead of time, so self damage is measured again from where we are now.
++   private boolean isUnsafeToPlace(BlockPos base, LivingEntity victim, double targetDamage) {
++      if (this.forceSuicideSetting.getValue() || this.isSelfInvulnerable()) {
++         return false;
++      }
++
++      LocalPlayer self = ClientAccess.argusclientMinecraft.player;
++      List<Object> ignoredPositions = Collections.emptyList();
++      double selfDamage = DamageUtils.getExplosionDamage(
++         Vec3.upFromBottomCenterOf(base, 1.0), self, this.getTargetBounds(self), 6.0, true, ignoredPositions, base
++      );
++      CrystalLethality lethality = CrystalLethality.classifyLethality(victim, targetDamage);
++      if (selfDamage >= EntityUtils.getPlayerHealthWithAbsorption()
++         && this.antiSuicideSetting.getValue()
++         && !(lethality.isKill() && self.isHolding(Items.TOTEM_OF_UNDYING))) {
++         return true;
++      }
++
++      return targetDamage < EntityUtils.getHealthWithAbsorption(victim) && selfDamage > CrystalDamagePolicy.PLACE.getMaximumSelfDamage();
++   }
++
+    private boolean isPlacementFaceVisible(BlockPos base, Direction direction) {
+       if (this.placeRangeSetting.getValue().equals(this.placeWallRangeSetting.getValue())) {
+          return true;
+@@ -570,7 +599,7 @@ public class AutoCrystalModule extends Module {
+                         targetDamage = Math.max(targetDamage, currentDamage);
+                      }
+ 
+-                     if (targetDamage < minimumDamage) {
++                     if (targetDamage < minimumDamage || this.isUnsafeToPlace(base, this.target, targetDamage)) {
+                         this.restoreSelectedSlot();
+                      } else if (!WorldUtils.isBedrockOrObsidian(base)) {
+                         if (selectedPlacement.kind() == CrystalPlacementKind.OBSIDIAN && this.basePlaceSetting.getValue()) {
+diff --git a/1.21.11/src/main/java/dev/argus/client/modules/combat/AutoMineModule.java b/1.21.11/src/main/java/dev/argus/client/modules/combat/AutoMineModule.java
+index 9450082..909b57c 100644
+--- a/1.21.11/src/main/java/dev/argus/client/modules/combat/AutoMineModule.java
++++ b/1.21.11/src/main/java/dev/argus/client/modules/combat/AutoMineModule.java
+@@ -1,5 +1,6 @@
+ package dev.argus.client.modules.combat;
+ 
++import dev.argus.client.settings.EnumSetting;
+ import dev.argus.client.ClientAccess;
+ import dev.argus.client.ClientContext;
+ import dev.argus.client.events.EventHandler;
+@@ -40,6 +41,9 @@ public final class AutoMineModule extends Module {
+    public final Setting<Boolean> raytraceSetting = this.add(new BooleanSetting("Raytrace", false));
+    public final Setting<Boolean> rotateSetting = this.add(new BooleanSetting("Rotate", false));
+    public final Setting<Boolean> ignoreNakedSetting = this.add(new BooleanSetting("IgnoreNaked", false));
++   public final Setting<dev.argus.client.settings.options.EntitySortChoice> prioritySetting = this.add(
++      new EnumSetting<>("Priority", dev.argus.client.settings.options.EntitySortChoice.CROSSHAIR)
++   );
+    public final Setting<Boolean> assistantSetting = this.add(new BooleanSetting("Assistant", false));
+    private final Setting<Boolean> targetsSetting = this.add(new BooleanSetting("Targets", false).markAsGroup().markVisibilityDependency());
+    public final Setting<Boolean> burrowSetting = this.add(new BooleanSetting("Burrow", true).dependsOn(this.targetsSetting));
+@@ -70,6 +74,13 @@ public final class AutoMineModule extends Module {
+    public final AutoMineMiningTracker miningTracker;
+    private boolean miningActive;
+ 
++   @Override
++   public void onToggle() {
++      // A break queued before disabling must not fire on the next enable.
++      this.pendingBreaks.clear();
++      this.miningActive = false;
++   }
++
+    private float getBreakDelayValue() {
+       // SpeedMine has no vanilla break delay to wait out.
+       return 0.0F;
+@@ -205,14 +216,16 @@ public final class AutoMineModule extends Module {
+                      Direction direction = this.selectMiningDirection(primary);
+                      if (direction != null) {
+                         float primaryDelay = 0.0F;
+-                        if (this.isExtraBreakEnabled() && secondary != null && !secondary.equals(primary) && !this.miningTracker.hasMiningActivity()) {
++                        // StrictDirection faces differ per block, so the second block needs its own.
++                        Direction secondaryDirection = secondary == null ? null : this.selectMiningDirection(secondary);
++                        if (this.isExtraBreakEnabled() && secondaryDirection != null && !secondary.equals(primary) && !this.miningTracker.hasMiningActivity()) {
+                            double rawSecondaryDelay = this.getBreakDelayValue();
+                            float secondaryDelay = (float)Math.ceil(rawSecondaryDelay);
+                            if (secondaryDelay > 0.0F) {
+                               SpeedMineModule.reset(speedMine);
+                            }
+ 
+-                           this.scheduleMining(secondary, direction, false, secondaryDelay);
++                           this.scheduleMining(secondary, secondaryDirection, false, secondaryDelay);
+                            primaryDelay += secondaryDelay + this.getBreakMode();
+                         }
+ 
+diff --git a/1.21.11/src/main/java/dev/argus/client/modules/combat/AutoMineTargetSelector.java b/1.21.11/src/main/java/dev/argus/client/modules/combat/AutoMineTargetSelector.java
+index bfbfb82..f82ffef 100644
+--- a/1.21.11/src/main/java/dev/argus/client/modules/combat/AutoMineTargetSelector.java
++++ b/1.21.11/src/main/java/dev/argus/client/modules/combat/AutoMineTargetSelector.java
+@@ -2,13 +2,10 @@ package dev.argus.client.modules.combat;
+ 
+ import dev.argus.client.ClientAccess;
+ import dev.argus.client.ClientContext;
+-import dev.argus.client.managers.RotationManager;
+ import dev.argus.client.utils.combat.BoundingBoxUtils;
+ import dev.argus.client.utils.entity.PlayerStateUtils;
+-import java.util.Comparator;
+ import java.util.stream.Stream;
+ import net.minecraft.client.player.AbstractClientPlayer;
+-import net.minecraft.util.Mth;
+ import net.minecraft.world.entity.player.Player;
+ import net.minecraft.world.phys.AABB;
+ 
+@@ -39,12 +36,6 @@ public final class AutoMineTargetSelector implements ClientAccess {
+                && !ClientContext.socialRegistry.isFriendPlayer(candidate)
+          )
+          .filter(candidate -> !this.module.ignoreNakedSetting.getValue() || PlayerStateUtils.hasArmor(candidate));
+-      Comparator<AbstractClientPlayer> yawOrder = Comparator.comparing(candidate -> {
+-         float yawSnapshot = ClientAccess.argusclientMinecraft.player.getYRot();
+-         float candidateYaw = RotationManager.getRotationsToEntity(candidate)[0];
+-         float yawDifference = Mth.degreesDifferenceAbs(yawSnapshot, candidateYaw);
+-         return yawDifference;
+-      });
+-      return filteredCandidates.min(yawOrder).orElse(null);
++      return filteredCandidates.min(this.module.prioritySetting.getValue().getComparator()).orElse(null);
+    }
+ }
+diff --git a/1.21.11/src/main/java/dev/argus/client/modules/combat/FeetPlaceModule.java b/1.21.11/src/main/java/dev/argus/client/modules/combat/FeetPlaceModule.java
+index ac24471..12e9cac 100644
+--- a/1.21.11/src/main/java/dev/argus/client/modules/combat/FeetPlaceModule.java
++++ b/1.21.11/src/main/java/dev/argus/client/modules/combat/FeetPlaceModule.java
+@@ -1,5 +1,10 @@
+ package dev.argus.client.modules.combat;
+ 
++import net.minecraft.world.InteractionHand;
++import dev.argus.client.events.RotationRequestEvent;
++import dev.argus.client.modules.combat.OffhandModule;
++import dev.argus.client.utils.world.BlockBreakEntry;
++import dev.argus.client.settings.NumberSetting;
+ import dev.argus.client.ClientAccess;
+ import dev.argus.client.ClientContext;
+ import dev.argus.client.events.BlockUpdateAppliedEvent;
+@@ -69,7 +74,7 @@ public class FeetPlaceModule extends PlacementModule {
+    private static AntiCheatModule antiCheat = ClientContext.getModule(AntiCheatModule.class);
+    private static SpeedMineModule speedMine = ClientContext.getModule(SpeedMineModule.class);
+    private final Setting<Boolean> fireworkSetting = this.add(new BooleanSetting("Firework", false));
+-   private final Setting<FeetPlaceModule.SequentialMode> sequentialSetting = this.add(new EnumSetting<>("Sequential", FeetPlaceModule.SequentialMode.NONE));
++   private final Setting<FeetPlaceModule.SequentialMode> sequentialSetting = this.add(new EnumSetting<>("Sequential", FeetPlaceModule.SequentialMode.STRICT));
+    private final Setting<Boolean> centerSetting = this.add(new BooleanSetting("Center", true));
+    private final Setting<Boolean> flattenSetting = this.add(new BooleanSetting("Flatten", true));
+    private final Setting<Boolean> coverSetting = this.add(new BooleanSetting("Cover", false));
+@@ -78,9 +83,15 @@ public class FeetPlaceModule extends PlacementModule {
+    private final Setting<Boolean> onlyObbySetting = this.add(new BooleanSetting("OnlyObby", false));
+    private final Setting<Boolean> instantSetting = this.add(new BooleanSetting("Instant", false));
+    private final FeetPlaceFireworkSupport fireworkSupport = new FeetPlaceFireworkSupport();
++   private final Setting<Boolean> prePlaceSetting = this.add(new BooleanSetting("PrePlace", false).markAsGroup());
++   private final Setting<Float> prePlaceAtSetting = this.add(new NumberSetting<>("BreakProgress", 0.8F, 0.1F, 1.0F).dependsOn(this.prePlaceSetting));
+    private boolean recentPositionCorrection;
+    private boolean sequentialPlacementComplete;
+-   private int nearbyCrystalCount;
++   private static final long CRYSTAL_PRESSURE_MILLIS = 5000L;
++   private final java.util.ArrayDeque<Long> crystalSpawnTimes = new java.util.ArrayDeque<>();
++   private boolean placementErrorLogged;
++   private final Set<BlockPos> solidSurround = new HashSet<>();
++   private boolean replacingBrokenBlock;
+    private boolean centered;
+ 
+    @Override
+@@ -122,7 +133,9 @@ public class FeetPlaceModule extends PlacementModule {
+ 
+    @Override
+    public void onEnable() {
+-      this.nearbyCrystalCount = 0;
++      this.crystalSpawnTimes.clear();
++      this.placementErrorLogged = false;
++      this.solidSurround.clear();
+       if (!this.isWorldUnavailable()) {
+          this.centered = false;
+          this.countNearbyCrystals();
+@@ -139,12 +152,22 @@ public class FeetPlaceModule extends PlacementModule {
+          if (entity instanceof EndCrystal) {
+             BlockPos crystalBase = entity.blockPosition().below();
+             if (occupiedPositions.contains(crystalBase)) {
+-               this.nearbyCrystalCount++;
++               this.crystalSpawnTimes.add(System.currentTimeMillis());
+             }
+          }
+       }
+    }
+ 
++   // SmartFace only counts recent crystals, so it switches off again once the pressure stops.
++   private boolean isUnderCrystalPressure() {
++      long cutoff = System.currentTimeMillis() - CRYSTAL_PRESSURE_MILLIS;
++      while (!this.crystalSpawnTimes.isEmpty() && this.crystalSpawnTimes.peekFirst() < cutoff) {
++         this.crystalSpawnTimes.pollFirst();
++      }
++
++      return this.crystalSpawnTimes.size() > 3;
++   }
++
+    private boolean isIgnoredMiningPosition(BlockPos position) {
+       if (!speedMine.isToggled()) {
+          return false;
+@@ -314,7 +337,12 @@ public class FeetPlaceModule extends PlacementModule {
+             }
+ 
+             super.runPlacementCycle();
+-         } catch (Throwable var5) {
++         } catch (RuntimeException failure) {
++            // Log once per enable instead of hiding the fault or spamming the log every tick.
++            if (!this.placementErrorLogged) {
++               this.placementErrorLogged = true;
++               failure.printStackTrace();
++            }
+          }
+       }
+    }
+@@ -434,7 +462,7 @@ public class FeetPlaceModule extends PlacementModule {
+       List<Vec3> offsets = new ArrayList<>(
+          List.of(new Vec3(-1.0, offsetY, 0.0), new Vec3(1.0, offsetY, 0.0), new Vec3(0.0, offsetY, 1.0), new Vec3(0.0, offsetY, -1.0))
+       );
+-      if (this.nearbyCrystalCount > 3 && this.smartFaceSetting.getValue()) {
++      if (this.smartFaceSetting.getValue() && this.isUnderCrystalPressure()) {
+          Stream<Vec3> offsetStream = offsets.stream();
+          Function<Vec3, Vec3> raiseOffset = offset -> offset.add(0.0, 1.0, 0.0);
+          Stream<Vec3> raisedOffsetStream = offsetStream.map(raiseOffset);
+@@ -475,16 +503,128 @@ public class FeetPlaceModule extends PlacementModule {
+ 
+    @EventHandler
+    private void runSequentialPlacement(BlockUpdateAppliedEvent event) {
+-      if (this.sequentialSetting.getValue() != FeetPlaceModule.SequentialMode.NONE
+-         && (this.sequentialSetting.getValue() == FeetPlaceModule.SequentialMode.STRONG || !this.sequentialPlacementComplete)) {
+-         this.runPlacementCycle();
++      if (this.sequentialSetting.getValue() == FeetPlaceModule.SequentialMode.NONE || this.isWorldUnavailable()) {
++         return;
++      }
++
++      // A block that was there and is now gone gets replaced at once, ignoring Delay.
++      boolean blockBroken = this.solidSurround.stream()
++         .anyMatch(position -> ClientAccess.argusclientMinecraft.level.getBlockState(position).canBeReplaced());
++      this.rememberSolidSurround();
++      if (blockBroken || this.sequentialSetting.getValue() == FeetPlaceModule.SequentialMode.STRONG || !this.sequentialPlacementComplete) {
++         this.replacingBrokenBlock = blockBroken;
++         try {
++            this.runPlacementCycle();
++         } finally {
++            this.replacingBrokenBlock = false;
++         }
++
+          this.sequentialPlacementComplete = this.hasPlacedThisCycle();
+       }
+    }
+ 
++   // Sends place packets at a surround block that is about to break, so one is already on the way when it does.
++   // The server ignores them while the block is still there.
++   @EventHandler(priority = 90)
++   private void prePlaceThreatenedBlocks(RotationRequestEvent event) {
++      if (!this.prePlaceSetting.getValue()
++         || this.isWorldUnavailable()
++         || ClientAccess.argusclientMinecraft.player.isPassenger()
++         || ClientAccess.argusclientMinecraft.player.isSpectator()
++         || !ClientAccess.argusclientMinecraft.player.isAlive()
++         || OffhandModule.isRecentSwapWindowActive()
++         || SpeedMineModule.isSwapPending()
++         || multiTaskModule.shouldPauseModule(this)) {
++         return;
++      }
++
++      List<BlockPos> threatened = this.collectThreatenedBlocks();
++      if (threatened.isEmpty()) {
++         return;
++      }
++
++      InventoryUtils.SwapSlot blockSlot = this.findPlacementSwapSlot();
++      if (!blockSlot.isFound()) {
++         return;
++      }
++
++      int previousSlot = ClientAccess.argusclientMinecraft.player.getInventory().getSelectedSlot();
++      InventoryUtils.swapTo(blockSlot);
++      int sent = 0;
++
++      for (BlockPos position : threatened) {
++         if (sent >= this.placementBptSetting.getValue()) {
++            break;
++         }
++
++         Direction face = BlockInteractionUtils.findSupportDirection(position, BlockInteractionUtils.isStrictDirectionEnabled());
++         if (face == null && !this.placementAirPlaceSetting.getValue()) {
++            continue;
++         }
++
++         if (this.placementRotateSetting.getValue()) {
++            ClientContext.rotationManager
++               .requestRotation(RotationManager.getRotationsToFace(position.getCenter(), face), this.getPlacementRotationPriority());
++         }
++
++         if (BlockInteractionUtils.sendPlacement(position, null, face, this.placementAirPlaceSetting.getValue(), InteractionHand.MAIN_HAND)) {
++            sent++;
++            if (this.placementRenderSetting.getValue()) {
++               ClientContext.featureBoxRenderer.addBox(this, position);
++            }
++         }
++      }
++
++      InventoryUtils.swapBack(previousSlot, blockSlot);
++   }
++
++   private List<BlockPos> collectThreatenedBlocks() {
++      BlockPos origin = this.getPlacementOrigin();
++      List<BlockPos> surround = new ArrayList<>(List.of(origin.north(), origin.south(), origin.east(), origin.west()));
++      if (this.flattenSetting.getValue()) {
++         surround.add(origin.below());
++      }
++
++      float threshold = this.prePlaceAtSetting.getValue();
++      List<BlockBreakEntry> entries = ClientContext.blockBreakTracker.getEntries();
++      List<BlockPos> threatened = new ArrayList<>();
++      synchronized (entries) {
++         for (BlockBreakEntry entry : entries) {
++            BlockPos position = entry.getPosition();
++            // A block already broken once counts too, because instant rebreak gives no warning.
++            if (surround.contains(position)
++               && !threatened.contains(position)
++               && entry.getEntityId() != ClientAccess.argusclientMinecraft.player.getId()
++               && (entry.getProgress() >= threshold || entry.isBroken())
++               && !ClientAccess.argusclientMinecraft.level.getBlockState(position).canBeReplaced()) {
++               threatened.add(position);
++            }
++         }
++      }
++
++      return threatened;
++   }
++
++   private void rememberSolidSurround() {
++      this.solidSurround.clear();
++      BlockPos origin = this.getPlacementOrigin();
++
++      for (BlockPos position : List.of(origin.north(), origin.south(), origin.east(), origin.west(), origin.below())) {
++         if (!ClientAccess.argusclientMinecraft.level.getBlockState(position).canBeReplaced()) {
++            this.solidSurround.add(position);
++         }
++      }
++   }
++
++   @Override
++   protected boolean bypassPlacementDelay() {
++      return this.replacingBrokenBlock;
++   }
++
+    @EventHandler
+    private void onLocalPlayerPreTick(LocalPlayerPreTickEvent event) {
+       this.sequentialPlacementComplete = false;
++      this.rememberSolidSurround();
+       if (this.flattenSetting.getValue()) {
+          // Flatten's hole check reads the scanned hole list, which is empty until something keeps the scan running.
+          ClientContext.holeManager.keepWarm();
+@@ -547,7 +687,7 @@ public class FeetPlaceModule extends PlacementModule {
+             Set<BlockPos> spawnSurroundPositions = PlayerStateUtils.getSurroundPositions(ClientAccess.argusclientMinecraft.player);
+             BlockPos crystalBase = crystalPosition.below();
+             if (spawnSurroundPositions.contains(crystalBase)) {
+-               this.nearbyCrystalCount++;
++               this.crystalSpawnTimes.add(System.currentTimeMillis());
+             }
+          };
+          client.execute(countSpawnedCrystal);
