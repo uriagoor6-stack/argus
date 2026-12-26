@@ -1,0 +1,39 @@
+name: Build Argus jar
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get Argus source
+        uses: actions/checkout@v4
+        with:
+          repository: Boyonbike/Argus-Client
+          ref: ace1ccdb350dfaedc6422bd2a9583c2ad6889178
+          path: argus
+
+      - name: Get the patch from this repo
+        uses: actions/checkout@v4
+        with:
+          path: mine
+
+      - name: Apply the changes
+        working-directory: argus
+        run: git apply ../mine/argus.patch
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Build
+        working-directory: argus/1.21.11
+        run: |
+          chmod +x gradlew
+          ./gradlew remapJar --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: argus-jar
+          path: argus/1.21.11/build/libs/*.jar
